@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/codicus-labs/emcipi/compare/v0.1.1...v0.1.2) - 2026-12-09
+
+### Added
+
+- *(oauth)* accept pasted redirect URL with login --no-browser ([#12](https://github.com/codicus-labs/emcipi/pull/12))
+
+### Other
+
+- filter commits that trigger release preparation ([#11](https://github.com/codicus-labs/emcipi/pull/11))
+- document conventional commit messages ([#9](https://github.com/codicus-labs/emcipi/pull/9))
+
 ## [0.1.1](https://github.com/codicus-labs/emcipi/compare/v0.1.0...v0.1.1) - 2026-11-25
 
 ### Other
