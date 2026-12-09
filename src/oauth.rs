@@ -193,9 +193,18 @@ pub async fn login(
     if open_browser {
         platform::open_url(&auth_url);
     }
-    let callback = wait_for_callback(listener, LOGIN_TIMEOUT).await?;
+    let callback = if open_browser {
+        wait_for_callback(listener, LOGIN_TIMEOUT).await?
+    } else {
+        // Over SSH the browser runs elsewhere and cannot reach the callback port.
+        eprintln!("If the browser cannot reach this machine, paste the URL it was redirected to:");
+        tokio::select! {
+            callback = wait_for_callback(listener, LOGIN_TIMEOUT) => callback?,
+            pasted = read_pasted_redirect() => pasted?,
+        }
+    };
     state
-        .handle_callback_url(&format!("http://127.0.0.1:{port}{callback}"))
+        .handle_callback_url(&callback)
         .await
         .context("authorization failed")?;
     eprintln!("Signed in to '{name}'.");
@@ -212,8 +221,26 @@ pub fn logout(name: &str) -> Result<bool> {
     }
 }
 
-/// Serves `/callback` on `listener` until the browser arrives; returns path and query.
+/// Reads the redirect URL the user copied from the browser's address bar.
+async fn read_pasted_redirect() -> Result<String> {
+    // A plain thread, because a blocking read on tokio's stdin would keep the runtime from
+    // shutting down when the callback wins.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(std::io::stdin().read_line(&mut line).map(|_| line));
+    });
+    let line = rx.await.context("cannot read the pasted URL")??;
+    let url = line.trim();
+    if url.is_empty() {
+        bail!("no URL pasted");
+    }
+    Ok(url.to_owned())
+}
+
+/// Serves `/callback` on `listener` until the browser arrives; returns the full URL.
 async fn wait_for_callback(listener: tokio::net::TcpListener, timeout: Duration) -> Result<String> {
+    let port = listener.local_addr()?.port();
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let app = Router::new().route(
@@ -240,7 +267,7 @@ async fn wait_for_callback(listener: tokio::net::TcpListener, timeout: Duration)
     let _ = done_tx.send(());
     let _ = server.await;
     match result {
-        Ok(Ok(callback)) => Ok(callback),
+        Ok(Ok(callback)) => Ok(format!("http://127.0.0.1:{port}{callback}")),
         Ok(Err(_)) => Err(anyhow!("login callback server stopped")),
         Err(_) => Err(anyhow!("no login within {timeout:?}")),
     }
