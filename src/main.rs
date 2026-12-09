@@ -104,7 +104,8 @@ enum Command {
     /// Sign in to an OAuth-protected HTTP server and store its tokens
     Login {
         server: String,
-        /// Only print the URL instead of opening the browser
+        /// Print the URL instead of opening the browser and accept the redirect URL pasted
+        /// back, for SSH and headless machines
         #[arg(long)]
         no_browser: bool,
     },

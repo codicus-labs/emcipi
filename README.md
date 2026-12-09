@@ -99,7 +99,7 @@ stdio servers only see a base environment (`PATH`, `HOME`, locale, proxy, …) p
 
 ### OAuth
 
-HTTP servers without an `Authorization` header can use OAuth. Sign in once with `emcipi login <server>` (opens the browser) and emcipi stores and refreshes the tokens; `emcipi logout <server>` removes them. A running gateway picks up a new login without a restart. Servers without dynamic client registration need `oauth = { client_id = "…", client_secret = "…" }`.
+HTTP servers without an `Authorization` header can use OAuth. Sign in once with `emcipi login <server>` (opens the browser) and emcipi stores and refreshes the tokens; `emcipi logout <server>` removes them. On SSH or headless machines use `emcipi login <server> --no-browser`: open the printed URL in any browser and paste the URL it gets redirected to back into the terminal. A running gateway picks up a new login without a restart. Servers without dynamic client registration need `oauth = { client_id = "…", client_secret = "…" }`.
 
 ## Modes
 
