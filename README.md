@@ -59,6 +59,8 @@ pi mcp add emcipi --url http://127.0.0.1:8808/mcp/static
 
 Clients with their own tool search (Claude Code, Pi) use `static`, others `dynamic`.
 
+emcipi implements `server/discover`, stateless Streamable HTTP, and catalog change notifications via `subscriptions/listen` from [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). Upstream connections prefer discovery and fall back to `initialize` for older servers. Clients using the older handshake can still connect.
+
 ## Configuration
 
 A complete, commented example: [`config.example.toml`](config.example.toml).
@@ -108,9 +110,25 @@ HTTP servers without an `Authorization` header can use OAuth. Sign in once with 
 
 The mode can be set globally, per CLI flag, per endpoint or per server (`mode = …`). The server setting wins.
 
+## Resources
+
+In both modes, enabled upstreams can expose resources through `resources/list`, `resources/templates/list`, and `resources/read`. emcipi namespaces resource URIs by upstream, including links in tool results. For example, `file:///docs/readme.md` on `docs` is exposed as `mcp-resource://emcipi/docs/file:///docs/readme.md`. Listings follow upstream pagination and may start stopped servers.
+
+Clients can listen for catalog changes and updates to individual resource URIs via `subscriptions/listen` (MCP 2026-07-28). Older clients receive catalog changes on their session and can use `resources/subscribe` and `resources/unsubscribe` for individual URIs. Updates depend on upstream subscription support. emcipi retries interrupted upstream subscriptions with backoff while the downstream subscription is active. When a watch is restored, emcipi sends a change notification so clients can re-read the resource or catalog. Individual notifications missed during the interruption are not replayed. Legacy HTTP notification streams are resumed by the transport when possible; emcipi cannot detect every permanent stream failure if the legacy session still answers requests. In-flight tool calls are not retried.
+
+## Prompts
+
+Both modes expose upstream prompts through `prompts/list` and `prompts/get`. Prompt names use the same upstream prefix and configured separator as tools (for example, `docs__compose`). emcipi forwards prompt arguments, rewrites resource links in prompt messages, and relays prompt-list change notifications for modern and legacy clients.
+
+## Skills over MCP
+
+Clients that support [the MCP Skills extension (SEP-2640)](https://skills.extensions.modelcontextprotocol.io/) can discover skills from enabled upstream servers using `skills/list` and `skills/get`, and read their files using `resources/read`. This works in both gateway modes and over both transports, with no extra configuration. Listing skills may connect to upstreams even when their tools are cached.
+
+emcipi gives each upstream its own URI namespace. For example, `skill://workflow/SKILL.md` on the `docs` server becomes `skill://emcipi/docs/skill://workflow/SKILL.md`. File content and manifest digests are forwarded unchanged. emcipi does not publish local skill directories or implement the optional `resources/directory/read` method.
+
 ## Idle stop and tool cache
 
-With `idle_timeout_secs`, unused stdio servers are stopped together with their child processes, so the `node` behind `npx` goes too. Tool lists are cached on disk, so neither listing tools nor restarting emcipi starts a server; only a real tool call does.
+With `idle_timeout_secs`, unused stdio servers are stopped together with their child processes, so the `node` behind `npx` goes too. Tool lists are cached on disk, so listing cached tools or restarting emcipi with a warm cache does not start a server. A tool call or skills request can start it again. Active catalog listeners, including legacy sessions, keep connected upstreams running. A subscription to an individual resource keeps its upstream running.
 
 Don't use it for servers that keep session state, such as browser automation or in-memory stores. Set `idle_timeout_secs = 0` for those.
 

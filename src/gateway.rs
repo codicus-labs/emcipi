@@ -7,28 +7,37 @@ use std::{
 
 use futures::future::join_all;
 use rmcp::{
-    ErrorData as McpError, Peer, RoleServer, ServerHandler,
+    ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceError,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-        Tool,
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        GetPromptRequestParams, GetPromptResponse, GetSkillRequestParams, GetSkillResult,
+        Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
+        ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+        ReadResourceRequestParams, ReadResourceResponse, ResourceContents, ServerCapabilities,
+        ServerConfig, Skill, SkillResources, SubscriptionFilter, Tool,
     },
-    service::{NotificationContext, RequestContext},
+    service::{NotificationContext, RequestContext, SubscriptionContext},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
+
+mod subscriptions;
+use subscriptions::LegacyWatches;
 
 use crate::{
     cache::ToolStore,
     config::{Config, HttpConfig, Mode, Overrides},
     search,
-    upstream::{Upstream, UpstreamOptions},
+    upstream::{CatalogChange, Upstream, UpstreamOptions},
 };
 
 const SEARCH_TOOLS: &str = "search_tools";
 const DESCRIBE_TOOLS: &str = "describe_tools";
 const CALL_TOOL: &str = "call_tool";
+const SKILL_URI_PREFIX: &str = "skill://emcipi/";
+const RESOURCE_URI_PREFIX: &str = "mcp-resource://emcipi/";
 
 const DEFAULT_SEARCH_LIMIT: usize = 8;
 const MAX_SEARCH_LIMIT: usize = 50;
@@ -62,7 +71,8 @@ pub struct Hub {
     state: std::sync::RwLock<Arc<State>>,
     peers: Mutex<Vec<Peer<RoleServer>>>,
     store: ToolStore,
-    tools_changed: broadcast::Sender<()>,
+    catalog_changed: broadcast::Sender<CatalogChange>,
+    stopping: CancellationToken,
     overrides: Overrides,
 }
 
@@ -75,24 +85,41 @@ pub struct State {
 }
 
 impl Hub {
-    pub fn new(mut cfg: Config, overrides: Overrides) -> Arc<Self> {
+    pub fn new(cfg: Config, overrides: Overrides) -> Arc<Self> {
+        Self::with_store(
+            cfg,
+            overrides,
+            ToolStore::new(crate::platform::default_cache_dir()),
+        )
+    }
+
+    fn with_store(mut cfg: Config, overrides: Overrides, store: ToolStore) -> Arc<Self> {
         overrides.apply(&mut cfg);
-        let store = ToolStore::new(crate::platform::default_cache_dir());
-        let (tools_changed, mut changes) = broadcast::channel(16);
-        let (state, _) = State::build(cfg, None, &store, &tools_changed);
+        let (catalog_changed, mut changes) = broadcast::channel(16);
+        let (state, _) = State::build(cfg, None, &store, &catalog_changed);
         let hub = Arc::new(Self {
             state: std::sync::RwLock::new(Arc::new(state)),
             peers: Mutex::default(),
             store,
-            tools_changed,
+            catalog_changed,
+            stopping: CancellationToken::new(),
             overrides,
         });
 
         let weak = Arc::downgrade(&hub);
         tokio::spawn(async move {
-            while let Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) = changes.recv().await {
+            loop {
+                let change = changes.recv().await;
                 let Some(hub) = weak.upgrade() else { break };
-                hub.notify_tools_changed().await;
+                match change {
+                    Ok(change) => hub.notify_catalog_changed(change).await,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for change in CatalogChange::ALL {
+                            hub.notify_catalog_changed(change).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
 
@@ -100,9 +127,12 @@ impl Hub {
         tokio::spawn(async move {
             loop {
                 let Some(hub) = weak.upgrade() else { break };
+                let subscribed = hub.has_catalog_listeners().await;
                 let state = hub.state();
                 drop(hub);
-                join_all(state.upstreams.iter().map(|u| u.stop_if_idle())).await;
+                if !subscribed {
+                    join_all(state.upstreams.iter().map(|u| u.stop_if_idle())).await;
+                }
                 let shortest_idle = state
                     .upstreams
                     .iter()
@@ -115,6 +145,7 @@ impl Hub {
                 tokio::time::sleep(period).await;
             }
         });
+        Self::recover_catalog_connections(&hub);
         hub
     }
 
@@ -130,6 +161,7 @@ impl Hub {
     }
 
     pub async fn shutdown(&self) {
+        self.stopping.cancel();
         join_all(self.state().upstreams.iter().map(|u| u.shutdown())).await;
     }
 
@@ -138,7 +170,8 @@ impl Hub {
     pub async fn reload(&self, mut cfg: Config) {
         self.overrides.apply(&mut cfg);
         let previous = self.state();
-        let (state, retired) = State::build(cfg, Some(&previous), &self.store, &self.tools_changed);
+        let (state, retired) =
+            State::build(cfg, Some(&previous), &self.store, &self.catalog_changed);
         let added: Vec<Arc<Upstream>> = state
             .upstreams
             .iter()
@@ -161,7 +194,9 @@ impl Hub {
                 upstream.shutdown().await;
             });
         }
-        self.notify_tools_changed().await;
+        for change in CatalogChange::ALL {
+            let _ = self.catalog_changed.send(change);
+        }
     }
 
     /// Reloads the config when the file changes (checked every 2 s) and, on Unix, on SIGHUP.
@@ -198,11 +233,15 @@ impl Hub {
         });
     }
 
-    async fn notify_tools_changed(&self) {
+    async fn notify_catalog_changed(&self, change: CatalogChange) {
         let mut peers = self.peers.lock().await;
         peers.retain(|p| !p.is_transport_closed());
         for peer in peers.iter() {
-            let _ = peer.notify_tool_list_changed().await;
+            let _ = match change {
+                CatalogChange::Tools => peer.notify_tool_list_changed().await,
+                CatalogChange::Resources => peer.notify_resource_list_changed().await,
+                CatalogChange::Prompts => peer.notify_prompt_list_changed().await,
+            };
         }
     }
 }
@@ -228,7 +267,7 @@ impl State {
         cfg: Config,
         previous: Option<&State>,
         store: &ToolStore,
-        tools_changed: &broadcast::Sender<()>,
+        catalog_changed: &broadcast::Sender<CatalogChange>,
     ) -> (Self, Vec<Arc<Upstream>>) {
         let startup_timeout = cfg.startup_timeout();
         let tool_timeout = cfg.tool_timeout();
@@ -241,7 +280,7 @@ impl State {
                     base_dir: cfg.base_dir.clone(),
                     startup_timeout,
                     idle_timeout: s.idle_timeout(cfg.idle_timeout_secs),
-                    tools_changed: tools_changed.clone(),
+                    catalog_changed: catalog_changed.clone(),
                     store: store.clone(),
                 };
                 let reused = previous
@@ -275,8 +314,8 @@ impl State {
         &self.upstreams
     }
 
-    pub fn qualified_name(&self, server: &str, tool: &str) -> String {
-        format!("{server}{}{tool}", self.separator)
+    pub fn qualified_name(&self, server: &str, name: &str) -> String {
+        format!("{server}{}{name}", self.separator)
     }
 
     fn has_dynamic(&self, default: Mode) -> bool {
@@ -310,6 +349,38 @@ impl State {
             }
         }
         out
+    }
+
+    async fn collect_catalog<T, F>(
+        &self,
+        method: &str,
+        list: impl Fn(Arc<Upstream>) -> F,
+        qualify: impl Fn(&str, &mut T),
+    ) -> Vec<T>
+    where
+        F: Future<Output = anyhow::Result<Vec<T>>>,
+    {
+        let results = join_all(
+            self.upstreams
+                .iter()
+                .map(|u| tokio::time::timeout(self.tool_timeout, list(u.clone()))),
+        )
+        .await;
+        let mut catalog = Vec::new();
+        for (upstream, result) in self.upstreams.iter().zip(results) {
+            match upstream_result(result) {
+                Ok(mut entries) => {
+                    for entry in &mut entries {
+                        qualify(&upstream.name, entry);
+                    }
+                    catalog.extend(entries);
+                }
+                Err(error) => {
+                    tracing::warn!(server = %upstream.name, method, code = ?error.code, "cannot list upstream catalog")
+                }
+            }
+        }
+        catalog
     }
 
     async fn route(&self, mut params: CallToolRequestParams) -> Result<CallToolResponse, McpError> {
@@ -350,7 +421,14 @@ impl State {
         // to the client<->gateway connection; rmcp attaches its own for the upstream hop.
         params.meta = None;
         match tokio::time::timeout(self.tool_timeout, upstream.call(params)).await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(mut response)) => {
+                if let CallToolResponse::Complete(result) = &mut response {
+                    for block in &mut result.content {
+                        qualify_content_block(server, block);
+                    }
+                }
+                Ok(response)
+            }
             Ok(Err(e)) => Ok(tool_error(format!("{qualified}: {e:#}"))),
             Err(_) => Ok(tool_error(format!(
                 "{qualified}: timed out after {:?}",
@@ -661,11 +739,20 @@ impl State {
 /// `None` follows the config.
 #[derive(Clone)]
 pub struct Gateway {
-    pub hub: Arc<Hub>,
-    pub mode: Option<Mode>,
+    hub: Arc<Hub>,
+    mode: Option<Mode>,
+    legacy_watches: Arc<LegacyWatches>,
 }
 
 impl Gateway {
+    pub fn new(hub: Arc<Hub>, mode: Option<Mode>) -> Self {
+        Self {
+            hub,
+            mode,
+            legacy_watches: Arc::default(),
+        }
+    }
+
     fn mode(&self, state: &State) -> Mode {
         self.mode.unwrap_or(state.default_mode)
     }
@@ -676,6 +763,12 @@ impl ServerHandler for Gateway {
         let caps = ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
+            .enable_prompts()
+            .enable_prompts_list_changed()
+            .enable_resources()
+            .enable_resources_list_changed()
+            .enable_resources_subscribe()
+            .enable_skills()
             .build();
         let info = ServerConfig::new(caps)
             .with_server_info(Implementation::new("emcipi", env!("CARGO_PKG_VERSION")));
@@ -690,6 +783,35 @@ impl ServerHandler for Gateway {
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         self.hub.peers.lock().await.push(context.peer);
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(self.filter_subscriptions(requested))
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        self.listen_for_changes(context).await;
+        Ok(())
+    }
+
+    async fn subscribe(
+        &self,
+        request: rmcp::model::SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.subscribe_legacy(request.uri, context.peer).await
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: rmcp::model::UnsubscribeRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.unsubscribe_legacy(&request.uri).await;
+        Ok(())
     }
 
     async fn list_tools(
@@ -708,7 +830,156 @@ impl ServerHandler for Gateway {
         if state.has_dynamic(mode) {
             tools.extend(state.meta_tools(mode));
         }
-        Ok(ListToolsResult::with_all_items(tools))
+        Ok(ListToolsResult::with_all_items(tools)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        reject_cursor(request)?;
+        let state = self.hub.state();
+        let prompts = state
+            .collect_catalog(
+                "prompts/list",
+                |u| async move { u.prompts().await },
+                |server, prompt| prompt.name = state.qualified_name(server, &prompt.name),
+            )
+            .await;
+        Ok(ListPromptsResult::with_all_items(prompts)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn get_prompt(
+        &self,
+        mut request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let state = self.hub.state();
+        let (upstream, name) = request
+            .name
+            .split_once(&state.separator)
+            .and_then(|(server, name)| Some((state.upstream(server)?, name)))
+            .filter(|(_, name)| !name.is_empty())
+            .ok_or_else(|| McpError::invalid_params("unknown prompt name", None))?;
+        request.name = name.to_owned();
+        request.meta = None;
+        let mut response = upstream_result(
+            tokio::time::timeout(state.tool_timeout, upstream.get_prompt(request)).await,
+        )?;
+        if let GetPromptResponse::Complete(result) = &mut response {
+            for message in &mut result.messages {
+                qualify_content_block(&upstream.name, &mut message.content);
+            }
+        }
+        Ok(response)
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        reject_cursor(request)?;
+        let items = self
+            .hub
+            .state()
+            .collect_catalog(
+                "resources/list",
+                |u| async move { u.resources().await },
+                |name, item| item.uri = qualify_resource_uri(name, &item.uri),
+            )
+            .await;
+        Ok(ListResourcesResult::with_all_items(items)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        reject_cursor(request)?;
+        let items = self
+            .hub
+            .state()
+            .collect_catalog(
+                "resources/templates/list",
+                |u| async move { u.resource_templates().await },
+                |name, item| item.uri_template = qualify_resource_uri(name, &item.uri_template),
+            )
+            .await;
+        Ok(ListResourceTemplatesResult::with_all_items(items)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        reject_cursor(request)?;
+        let items = self
+            .hub
+            .state()
+            .collect_catalog(
+                "skills/list",
+                |u| async move { u.skills().await },
+                qualify_skill,
+            )
+            .await;
+        Ok(ListSkillsResult::with_all_items(items)
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn get_skill(
+        &self,
+        mut request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        let state = self.hub.state();
+        let (upstream, uri) = resource_upstream(&state, &request.uri)
+            .ok_or_else(|| McpError::invalid_params("unknown skill URI", None))?;
+        request.uri = uri.to_owned();
+        request.meta = None;
+        let mut result = upstream_result(
+            tokio::time::timeout(state.tool_timeout, upstream.get_skill(request)).await,
+        )?;
+        qualify_skill(&upstream.name, &mut result.skill);
+        Ok(result.with_ttl_ms(0).with_cache_scope(CacheScope::Private))
+    }
+
+    async fn read_resource(
+        &self,
+        mut request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let state = self.hub.state();
+        let (upstream, uri) = resource_upstream(&state, &request.uri)
+            .ok_or_else(|| McpError::resource_not_found("unknown resource URI", None))?;
+        request.uri = uri.to_owned();
+        request.meta = None;
+        let response = upstream_result(
+            tokio::time::timeout(state.tool_timeout, upstream.read_resource(request)).await,
+        )?;
+        match response {
+            ReadResourceResponse::Complete(mut result) => {
+                for content in &mut result.contents {
+                    qualify_resource_content(&upstream.name, content);
+                }
+                Ok(ReadResourceResponse::Complete(
+                    result.with_ttl_ms(0).with_cache_scope(CacheScope::Private),
+                ))
+            }
+            other => Ok(other),
+        }
     }
 
     async fn call_tool(
@@ -735,6 +1006,77 @@ impl ServerHandler for Gateway {
             }
         }
         state.route(request).await
+    }
+}
+
+fn reject_cursor(request: Option<PaginatedRequestParams>) -> Result<(), McpError> {
+    if request.is_some_and(|params| params.cursor.is_some()) {
+        Err(McpError::invalid_params("unexpected catalog cursor", None))
+    } else {
+        Ok(())
+    }
+}
+
+fn qualify_skill(server: &str, skill: &mut Skill) {
+    skill.uri = qualify_resource_uri(server, &skill.uri);
+    if let SkillResources::Files(files) = &mut skill.resources {
+        for file in files {
+            file.uri = qualify_resource_uri(server, &file.uri);
+        }
+    }
+}
+
+fn qualify_content_block(server: &str, block: &mut ContentBlock) {
+    match block {
+        ContentBlock::ResourceLink(link) => link.uri = qualify_resource_uri(server, &link.uri),
+        ContentBlock::Resource(embedded) => {
+            qualify_resource_content(server, &mut embedded.resource)
+        }
+        _ => {}
+    }
+}
+
+fn qualify_resource_content(server: &str, content: &mut ResourceContents) {
+    match content {
+        ResourceContents::TextResourceContents { uri, .. }
+        | ResourceContents::BlobResourceContents { uri, .. } => {
+            *uri = qualify_resource_uri(server, uri);
+        }
+        _ => {}
+    }
+}
+
+fn qualify_resource_uri(server: &str, uri: &str) -> String {
+    let prefix = if uri.starts_with("skill://") {
+        SKILL_URI_PREFIX
+    } else {
+        RESOURCE_URI_PREFIX
+    };
+    // Keep the original path intact for relative references and URI templates.
+    format!("{prefix}{server}/{uri}")
+}
+
+fn resource_upstream<'a, 'b>(state: &'a State, uri: &'b str) -> Option<(&'a Upstream, &'b str)> {
+    let (server, original) = uri
+        .strip_prefix(RESOURCE_URI_PREFIX)
+        .or_else(|| uri.strip_prefix(SKILL_URI_PREFIX))?
+        .split_once('/')?;
+    if original.is_empty() {
+        return None;
+    }
+    Some((state.upstream(server)?.as_ref(), original))
+}
+
+fn upstream_result<T>(
+    result: Result<anyhow::Result<T>, tokio::time::error::Elapsed>,
+) -> Result<T, McpError> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => match error.downcast::<ServiceError>() {
+            Ok(ServiceError::McpError(error)) => Err(error),
+            _ => Err(McpError::internal_error("upstream request failed", None)),
+        },
+        Err(_) => Err(McpError::internal_error("upstream request timed out", None)),
     }
 }
 
@@ -796,11 +1138,205 @@ fn tool_error(text: String) -> CallToolResponse {
 }
 
 #[cfg(test)]
+mod protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::{
+        ServiceExt,
+        model::{ProtocolVersion, ReadResourceResult, SkillFrontmatter, SkillResource},
+        transport::streamable_http_server::{
+            StreamableHttpService, session::local::LocalSessionManager,
+        },
+    };
 
     fn config(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    const WORKFLOW: &str = "skill://workflow/SKILL.md";
+    const ASSET: &str = "skill://workflow/assets/example.bin";
+    const NESTED: &str = "github://team/repo/skills/nested/SKILL.md";
+    const HIDDEN: &str = "skill://hidden/SKILL.md";
+    const DIGEST: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[derive(Clone, Copy)]
+    struct SkillServer(&'static str);
+
+    impl SkillServer {
+        fn workflow_text(self) -> String {
+            format!(
+                "---\nname: workflow\ndescription: {}\n---\n# Workflow\n",
+                self.0
+            )
+        }
+
+        fn workflow(self) -> Skill {
+            let digest = match self.0 {
+                "alpha" => {
+                    "sha256:7344c7236dafb5a760c2892c79f7bc65f68a75581eff34b2d967c7652d39705d"
+                }
+                "beta" => "sha256:71e611c921f361b87b706b630154b5c5ca661357565c031a0b89c47870cc98b9",
+                _ => unreachable!(),
+            };
+            Skill::new(
+                WORKFLOW,
+                SkillFrontmatter::new("workflow", self.0),
+                SkillResources::Files(vec![
+                    SkillResource::new(WORKFLOW, digest, self.workflow_text().len() as u64),
+                    SkillResource::new(ASSET, DIGEST, 3),
+                ]),
+            )
+        }
+    }
+
+    impl ServerHandler for SkillServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(
+                ServerCapabilities::builder()
+                    .enable_resources()
+                    .enable_skills()
+                    .build(),
+            )
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        }
+
+        async fn list_skills(
+            &self,
+            params: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListSkillsResult, McpError> {
+            match params.and_then(|p| p.cursor).as_deref() {
+                None => {
+                    let mut page = ListSkillsResult::with_all_items(vec![self.workflow()]);
+                    page.next_cursor = Some("second".into());
+                    Ok(page)
+                }
+                Some("second") => Ok(ListSkillsResult::with_all_items(vec![Skill::new(
+                    NESTED,
+                    SkillFrontmatter::new("nested", self.0),
+                    SkillResources::Dynamic,
+                )])),
+                _ => Err(McpError::invalid_params("unknown cursor", None)),
+            }
+        }
+
+        async fn get_skill(
+            &self,
+            params: GetSkillRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<GetSkillResult, McpError> {
+            let skill = match params.uri.as_str() {
+                WORKFLOW => self.workflow(),
+                HIDDEN => Skill::new(
+                    HIDDEN,
+                    SkillFrontmatter::new("hidden", self.0),
+                    SkillResources::Dynamic,
+                ),
+                _ => return Err(McpError::invalid_params("unknown skill", None)),
+            };
+            Ok(GetSkillResult::new(skill))
+        }
+
+        async fn read_resource(
+            &self,
+            params: ReadResourceRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceResponse, McpError> {
+            let content = match params.uri.as_str() {
+                WORKFLOW => ResourceContents::text(self.workflow_text(), WORKFLOW),
+                ASSET => ResourceContents::blob("YWJj", ASSET),
+                _ => return Err(McpError::resource_not_found("unknown file", None)),
+            };
+            Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                vec![content],
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn skills_are_discovered_and_read_through_the_gateway() {
+        let service = |name| {
+            StreamableHttpService::new(
+                move || Ok(SkillServer(name)),
+                Arc::new(LocalSessionManager::default()),
+                Default::default(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route_service("/alpha", service("alpha"))
+            .route_service("/beta", service("beta"));
+        let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hub = Hub::with_store(
+            config(&format!(
+                "[servers.alpha]\nurl = 'http://{addr}/alpha'\n[servers.beta]\nurl = 'http://{addr}/beta'"
+            )),
+            Overrides::default(),
+            ToolStore::new(None),
+        );
+        let gateway = Gateway::new(hub.clone(), Some(Mode::Dynamic));
+        let (server_io, client_io) = tokio::io::duplex(16 * 1024);
+        let (server, client) = tokio::join!(gateway.serve(server_io), ().serve(client_io));
+        let server = server.unwrap();
+        let client = client.unwrap();
+        let capabilities = &client.peer_info().unwrap().capabilities;
+        assert!(capabilities.supports_skills() && capabilities.resources.is_some());
+        let skills = client.list_all_skills().await.unwrap();
+        assert_eq!(
+            skills.iter().map(|s| s.uri.as_str()).collect::<Vec<_>>(),
+            [
+                "skill://emcipi/alpha/skill://workflow/SKILL.md",
+                "mcp-resource://emcipi/alpha/github://team/repo/skills/nested/SKILL.md",
+                "skill://emcipi/beta/skill://workflow/SKILL.md",
+                "mcp-resource://emcipi/beta/github://team/repo/skills/nested/SKILL.md",
+            ]
+        );
+        let workflow = &skills[2];
+        let fetched = client
+            .get_skill(GetSkillRequestParams::new(&workflow.uri))
+            .await
+            .unwrap();
+        assert_eq!(&fetched.skill, workflow);
+        let hidden = client
+            .get_skill(GetSkillRequestParams::new(qualify_resource_uri(
+                "alpha", HIDDEN,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(hidden.skill.frontmatter.name, "hidden");
+        let entry = client
+            .read_resource(ReadResourceRequestParams::new(&workflow.uri))
+            .await
+            .unwrap();
+        assert_eq!(
+            entry.contents,
+            [ResourceContents::text(
+                SkillServer("beta").workflow_text(),
+                &workflow.uri
+            )]
+        );
+        let SkillResources::Files(files) = &workflow.resources else {
+            panic!("missing manifest")
+        };
+        let file = &files[1];
+        let relative = reqwest::Url::parse(&workflow.uri)
+            .unwrap()
+            .join("assets/example.bin")
+            .unwrap();
+        assert_eq!(relative.as_str(), file.uri);
+        assert_eq!(file, &SkillResource::new(&file.uri, DIGEST, 3));
+        let bytes = client
+            .read_resource(ReadResourceRequestParams::new(&file.uri))
+            .await
+            .unwrap();
+        assert_eq!(bytes.contents, [ResourceContents::blob("YWJj", &file.uri)]);
+        client.cancel().await.unwrap();
+        server.cancel().await.unwrap();
+        hub.shutdown().await;
+        http.abort();
     }
 
     #[test]
