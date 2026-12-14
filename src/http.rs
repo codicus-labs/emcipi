@@ -33,18 +33,32 @@ pub async fn serve(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let cfg = opts.cfg;
+    let base = cfg.path.trim_end_matches('/');
+    let listener = tokio::net::TcpListener::bind(&cfg.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", cfg.listen))?;
+    let app = router(hub, opts, &shutdown);
+    tracing::info!(
+        "listening on http://{}{base} (also {base}/static and {base}/dynamic)",
+        cfg.listen
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move { shutdown.cancelled().await })
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn router(hub: Arc<Hub>, opts: HttpOptions<'_>, shutdown: &CancellationToken) -> Router {
+    let cfg = opts.cfg;
     let mut server_cfg =
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token());
     if let Some(hosts) = &cfg.allowed_hosts {
         server_cfg = server_cfg.with_allowed_hosts(hosts.clone());
     }
     let service = |mode: Option<Mode>| {
-        let gateway = Gateway {
-            hub: hub.clone(),
-            mode,
-        };
+        let hub = hub.clone();
         StreamableHttpService::new(
-            move || Ok(gateway.clone()),
+            move || Ok(Gateway::new(hub.clone(), mode)),
             Arc::new(LocalSessionManager::default()),
             server_cfg.clone(),
         )
@@ -62,21 +76,9 @@ pub async fn serve(
             async move { require_token(&expected, req, next).await }
         }));
     }
-    let app = Router::new()
+    Router::new()
         .route("/health", get(|| async { "ok" }))
-        .merge(mcp);
-
-    let listener = tokio::net::TcpListener::bind(&cfg.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", cfg.listen))?;
-    tracing::info!(
-        "listening on http://{}{base} (also {base}/static and {base}/dynamic)",
-        cfg.listen
-    );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { shutdown.cancelled().await })
-        .await?;
-    Ok(())
+        .merge(mcp)
 }
 
 async fn require_token(expected: &str, req: Request, next: Next) -> Response {

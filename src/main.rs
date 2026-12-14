@@ -213,10 +213,7 @@ async fn main() -> Result<()> {
             let hub = Hub::new(cfg, overrides);
             hub.warm_up();
             hub.watch_config(path, None);
-            let gateway = Gateway {
-                hub: hub.clone(),
-                mode: None,
-            };
+            let gateway = Gateway::new(hub.clone(), None);
             let service = gateway.serve(rmcp::transport::stdio()).await?;
             tokio::select! {
                 _ = service.waiting() => {}
